@@ -21,7 +21,7 @@ The first implementation is server-side. The device is expected to be a LilyGO T
 
 - Use an H3 cell ID at resolution 7 as the working cache unit. This is a starting point to validate against the device’s screen, storage, and movement patterns.
 - Store metadata for each individual cell in PostgreSQL. Store each completed binary cell as a file, not in a database BLOB.
-- Use Overpass.ch to fetch OSM data in grouped requests. A batch covers nearby pending H3 cells with one query; then the server clips the returned geometry and writes separate cell files.
+- Use Overpass.ch with one request-scoped batch. Combine only the requested cell and its missing or expired immediate neighbors into one query. Keep batches from separate requests separate, even when their bounding boxes overlap. The server clips returned geometry and writes separate cell files.
 - Request XML with out body geom(bbox) so the response contains both highway tags and way coordinates. Tags-only output omitted coordinates in a live check. Stream the XML from a temporary response file with XMLReader, keep only highway values and coordinates in memory, and delete the temporary file immediately after parsing.
 - Keep one to two years as the initial tile freshness range to evaluate. Retain a compatible old tile while a refresh runs.
 - Use a local public filesystem disk during development. For Laravel Cloud, use a public S3-compatible Object Storage bucket for tile files and PostgreSQL for cell and batch metadata. `MAP_TILE_DISK` must match the bucket's Laravel disk name. The bucket must be public because `/map` returns direct tile URLs; do not set per-object public ACLs on Cloudflare R2.
@@ -39,12 +39,12 @@ Clip or otherwise split line geometry at H3 boundaries, with a small shared edge
 
 1. The device requests a specific H3 cell.
 2. Laravel checks the cell record and file. A fresh ready file is returned immediately.
-3. On a real device request, Laravel also checks the immediate neighbors. It queues the requested cell at higher priority and missing or expired neighbors at lower priority. Neighbor jobs do not expand the ring again.
-4. Laravel deduplicates the pending cells and groups nearby work into a map-data batch. A batch describes the set of cells and one Overpass query area.
+3. On a real device request, Laravel also checks the immediate neighbors. It queues eligible cells from this request together; the job does not expand the ring again.
+4. Laravel groups the missing or expired cells from this request's requested cell and immediate-neighbor ring into one map-data batch. It does not merge cells from separate requests.
 5. One serialized Overpass request fetches the selected OSM features for the batch. The result is clipped into individual H3 cell geometries, simplified, encoded, compressed, validated, and stored as separate tile files. All cells from the fetch should record the same OSM data timestamp.
 6. Each cell record is marked ready only after its new file has been written and validated. Later requests reuse that file without querying Overpass again.
 
-A batch may produce more cell files than the device asked for directly. This is intentional: it amortizes one Overpass request across the requested cell and its pending neighbors. When two pending groups overlap, reuse or join the existing batch where practical instead of fetching the same area again.
+A batch may produce more cell files than the device asked for directly. This amortizes one Overpass request across the requested cell and its pending neighbors. New work from each request goes into its own batch. If a cell is already queued or processing, its existing state prevents duplicate work for that cell; other missing cells from the new request stay in the new request's batch.
 
 ## Overpass query budget and batching
 
@@ -54,11 +54,11 @@ These limits make batching and de-duplication part of the service design:
 
 - Use a single shared Overpass request lane across all queue workers and application instances. A single-worker queue or a shared lock/semaphore can enforce the one-request limit. A per-job unique ID alone does not prevent different batches from running concurrently.
 - Keep Overpass network fetches serialized. Local clipping, simplification, encoding, and storage of the fetched batch may run independently after the response is received.
-- Prefer one bounding-box query around a group of pending cells as the initial approach. It may include some area outside the hexagons, but one result can be clipped into all member cells.
+- Prefer one bounding-box query around the pending cells from a single request as the initial approach. It may include some area outside the hexagons, but one result can be clipped into all member cells.
 - Overpass QL also supports polygon selection, so an individual cell or a sparse batch can use polygon geometry if that materially reduces returned data. Polygon selection does not remove the need to clip ways locally; line features can cross cell boundaries, and a way may extend beyond the selected area.
-- Filter by the needed OSM feature classes in the query. Keep batch size bounded so a dense area does not exceed the query time, memory, or response-size limits. Split an oversized batch and retry smaller pieces.
+- Filter by the needed OSM feature classes in the query. Keep each query scoped to one request's neighborhood. If a dense area still exceeds the query time, memory, or response-size limits, split that request's work into smaller pieces and retry.
 - The current batch query is one highway-filtered bounding-box request. It uses XML out body geom because Overpass's tags-only output omitted way coordinates in the live test. The worker streams XML instead of decoding a full JSON document, stores only highway values and coordinates in memory, and removes the temporary response file after parsing.
-- Do not query again for a healthy cell with the current source, style, and format versions. Reuse prepared results, merge overlapping queued work, and record provider usage and failures so monthly usage is visible.
+- Do not query again for a healthy cell with the current source, style, and format versions. Reuse prepared results, keep separate requests in separate batches, and record provider usage and failures so monthly usage is visible.
 - Back off on 429 and 503 responses, honor Retry-After, and avoid rapid repeated polling from the device. If a batch is waiting for provider capacity, leave it queued and return an appropriate retry hint.
 - Keep the Overpass.ch API key in server-side environment configuration. Never include it in firmware, tile files, client responses, or logs.
 
@@ -68,7 +68,7 @@ If this service grows beyond a small personal workload or needs more predictable
 
 - `GET /map?lat=<latitude>&lng=<longitude>` validates coordinate ranges, maps the point to H3 resolution 7, records the center cell and its six immediate neighbors, and queues missing or expired cells.
 - Requests are limited to 10 per minute per client IP. The route is unauthenticated for the first trial.
-- Nearby cells from still-queued batches can be merged, up to 13 cells per batch. A running batch is left unchanged. One queue job makes one Overpass request for its batch and never expands its neighbor ring.
+- Each request creates at most one batch from the missing or expired cells in its requested cell and six immediate neighbors. Separate requests are never merged, even if they are nearby. Cells already queued or processing are not queued again. One queue job makes one Overpass request for its batch and never expands its neighbor ring.
 - The response is JSON. It includes the requested cell, statuses and public tile URLs for cells that are ready, the H3D1+zlib format identifier, OpenStreetMap attribution, and a retry hint when generation is pending.
 - `GET /stats` displays tile-bearing cell count, queued and failed cells, total queue job attempts, Overpass.ch call attempts, average batch processing time, and recent batch details. It is currently unauthenticated like the map route.
 
@@ -154,7 +154,7 @@ These figures are a small-area prototype measurement, not a global size or perfo
 The initial server-side milestone is implemented in this repository:
 
 1. `H3Cell`, `MapProcessingBatch`, and `OverpassCall` models record cell lifecycle, batch attempts, and provider calls.
-2. The `/map` endpoint validates coordinates, indexes resolution 7, warms one neighbor ring, and queues nearby overlapping cells in batches up to 13.
+2. The `/map` endpoint validates coordinates, indexes resolution 7, warms one neighbor ring, and queues the missing cells from that request in a request-scoped batch.
 3. Queue middleware serializes Overpass work with a shared cache lock. Provider 429 and 503 responses honor `Retry-After`; other failures retry with backoff.
 4. The worker fetches one bounding-box query per batch, clips and simplifies road lines into H3 cells, encodes H3D1, compresses it, and stores versioned tile files.
 5. The Overpass XML is temporarily streamed to disk to avoid holding a second full response in memory. The file is deleted after parsing; a successful tile replacement updates cell metadata before the previous object is deleted.

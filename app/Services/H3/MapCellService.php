@@ -23,9 +23,7 @@ class MapCellService
                 fn (string $cellId): bool => $cellId !== $requestedId,
             )),
         );
-        $cellDisks = $this->grid->disks($cellIds);
-
-        $createdBatchIds = DB::transaction(function () use ($cellIds, $cellDisks, $requestedId, $resolution): array {
+        $createdBatchIds = DB::transaction(function () use ($cellIds, $requestedId, $resolution): array {
             $now = now();
             $rows = array_map(fn (string $cellId): array => [
                 'h3_index' => $cellId,
@@ -72,60 +70,30 @@ class MapCellService
                 }
             }
 
-            $queuedBatches = MapProcessingBatch::query()
-                ->where('status', 'queued')
-                ->orderBy('id')
-                ->limit(50)
-                ->lockForUpdate()
-                ->get();
             $createdBatchIds = [];
 
-            foreach ($candidates as $cell) {
-                $assigned = false;
-                $cellDisk = $cellDisks[$cell->h3_index] ?? [$cell->h3_index];
+            if ($candidates !== []) {
+                $batchCellIds = array_map(
+                    fn (H3Cell $cell): string => $cell->h3_index,
+                    $candidates,
+                );
+                $batch = MapProcessingBatch::query()->create([
+                    'status' => 'queued',
+                    'cell_ids' => $batchCellIds,
+                    'cell_count' => count($batchCellIds),
+                    'attempt_count' => 0,
+                ]);
 
-                foreach ($queuedBatches as $batch) {
-                    $batchCellIds = $batch->cell_ids ?? [];
-
-                    if (count($batchCellIds) >= (int) config('maps.batch_size', 13)
-                        || array_intersect($batchCellIds, $cellDisk) === []) {
-                        continue;
-                    }
-
-                    $batchCellIds[] = $cell->h3_index;
-                    $batchCellIds = array_values(array_unique($batchCellIds));
-                    $batch->forceFill([
-                        'cell_ids' => $batchCellIds,
-                        'cell_count' => count($batchCellIds),
-                    ])->save();
+                foreach ($candidates as $cell) {
                     $cell->forceFill([
                         'status' => 'queued',
                         'map_processing_batch_id' => $batch->id,
                         'retry_after_at' => null,
                         'error_message' => null,
                     ])->save();
-                    $assigned = true;
-                    break;
                 }
 
-                if ($assigned) {
-                    continue;
-                }
-
-                $batch = MapProcessingBatch::query()->create([
-                    'status' => 'queued',
-                    'cell_ids' => [$cell->h3_index],
-                    'cell_count' => 1,
-                    'attempt_count' => 0,
-                ]);
-                $queuedBatches->push($batch);
                 $createdBatchIds[] = $batch->id;
-                $cell->forceFill([
-                    'status' => 'queued',
-                    'map_processing_batch_id' => $batch->id,
-                    'retry_after_at' => null,
-                    'error_message' => null,
-                ])->save();
             }
 
             return $createdBatchIds;
