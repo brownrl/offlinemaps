@@ -1,6 +1,6 @@
 # Offline Map Tile Service
 
-**Status:** The first Laravel implementation is in place. It uses H3 resolution 7, grouped Overpass.ch queries, and the prototype H3D1 binary format. The device decoder and production map style still need validation on the LilyGO hardware.
+**Status:** The Laravel request, queue, tile, and stats flow is implemented, along with an emulator prototype. It uses H3 resolution 7 and H3D1+zlib tiles. A local seven-cell Brussels batch now completes within a 192 MiB PHP memory limit and produces road segments. The emulator has reached the deployed API, but the currently deployed worker still fails on Overpass response memory; the updated local parser needs a deployment before that emulator request can be repeated against the fixed worker. Physical hardware and final map styling remain unverified.
 
 ## Purpose
 
@@ -22,6 +22,7 @@ The first implementation is server-side. The device is expected to be a LilyGO T
 - Use an H3 cell ID at resolution 7 as the working cache unit. This is a starting point to validate against the device’s screen, storage, and movement patterns.
 - Store metadata for each individual cell in PostgreSQL. Store each completed binary cell as a file, not in a database BLOB.
 - Use Overpass.ch to fetch OSM data in grouped requests. A batch covers nearby pending H3 cells with one query; then the server clips the returned geometry and writes separate cell files.
+- Request XML with out body geom(bbox) so the response contains both highway tags and way coordinates. Tags-only output omitted coordinates in a live check. Stream the XML from a temporary response file with XMLReader, keep only highway values and coordinates in memory, and delete the temporary file immediately after parsing.
 - Keep one to two years as the initial tile freshness range to evaluate. Retain a compatible old tile while a refresh runs.
 - Use a local public filesystem disk during development. For Laravel Cloud, use a public S3-compatible Object Storage bucket for tile files and PostgreSQL for cell and batch metadata. `MAP_TILE_DISK` must match the bucket's Laravel disk name. The bucket must be public because `/map` returns direct tile URLs; do not set per-object public ACLs on Cloudflare R2.
 - Generate cells on demand. A device request warms the requested cell and, at most, its immediate neighbor ring. Jobs must not recursively request another neighbor ring.
@@ -56,6 +57,7 @@ These limits make batching and de-duplication part of the service design:
 - Prefer one bounding-box query around a group of pending cells as the initial approach. It may include some area outside the hexagons, but one result can be clipped into all member cells.
 - Overpass QL also supports polygon selection, so an individual cell or a sparse batch can use polygon geometry if that materially reduces returned data. Polygon selection does not remove the need to clip ways locally; line features can cross cell boundaries, and a way may extend beyond the selected area.
 - Filter by the needed OSM feature classes in the query. Keep batch size bounded so a dense area does not exceed the query time, memory, or response-size limits. Split an oversized batch and retry smaller pieces.
+- The current batch query is one highway-filtered bounding-box request. It uses XML out body geom because Overpass's tags-only output omitted way coordinates in the live test. The worker streams XML instead of decoding a full JSON document, stores only highway values and coordinates in memory, and removes the temporary response file after parsing.
 - Do not query again for a healthy cell with the current source, style, and format versions. Reuse prepared results, merge overlapping queued work, and record provider usage and failures so monthly usage is visible.
 - Back off on 429 and 503 responses, honor Retry-After, and avoid rapid repeated polling from the device. If a batch is waiting for provider capacity, leave it queued and return an appropriate retry hint.
 - Keep the Overpass.ch API key in server-side environment configuration. Never include it in firmware, tile files, client responses, or logs.
@@ -145,7 +147,7 @@ The separate local demo queried one bounding box for a resolution 7 center cell 
 - Seven zlib-compressed files: about 23.1 KB total, roughly 2.7–4.4 KB per cell
 - Initial fetch plus conversion: about 3.5 seconds; converting the cached response for all seven cells: about 0.3 seconds
 
-These figures are a small-area prototype measurement, not a global size or performance guarantee. The demo used an experimental H3D1 binary with zlib and a single simplification setting; it did not implement LZM, EBM, town labels, or a finished pair of screen-specific levels of detail. The separate local demo directory contains the build script and tile-size report; it is outside this Laravel repository. Laravel keeps the OSM JSON in memory, records each Overpass attempt, reads the key from `OVERPASS_CH_KEY`, respects `Retry-After` for 429 and 503 responses, and does not persist the raw OSM response.
+These figures are a small-area prototype measurement, not a global size or performance guarantee. The demo used an experimental H3D1 binary with zlib and a single simplification setting; it did not implement LZM, EBM, town labels, or a finished pair of screen-specific levels of detail. The separate local demo directory contains the build script and tile-size report; it is outside this Laravel repository. A later Laravel run around central Brussels fetched a 31.3 MB XML response for seven cells in 16.9 seconds and completed the batch in 21.2 seconds under a 192 MiB PHP memory limit. It wrote seven tiles, each 30–66 KB, with roughly 3,600–8,700 road segments. This is one local measurement, not a performance guarantee. Laravel records each Overpass attempt, reads the key from `OVERPASS_CH_KEY`, respects `Retry-After` for 429 and 503 responses, and removes the temporary XML response after parsing; only the compact highway-and-coordinate arrays remain in memory during tile construction.
 
 ## First Laravel implementation
 
@@ -155,7 +157,7 @@ The initial server-side milestone is implemented in this repository:
 2. The `/map` endpoint validates coordinates, indexes resolution 7, warms one neighbor ring, and queues nearby overlapping cells in batches up to 13.
 3. Queue middleware serializes Overpass work with a shared cache lock. Provider 429 and 503 responses honor `Retry-After`; other failures retry with backoff.
 4. The worker fetches one bounding-box query per batch, clips and simplifies road lines into H3 cells, encodes H3D1, compresses it, and stores versioned tile files.
-5. The OSM JSON is not written to disk. A successful replacement updates cell metadata before the previous object is deleted.
+5. The Overpass XML is temporarily streamed to disk to avoid holding a second full response in memory. The file is deleted after parsing; a successful tile replacement updates cell metadata before the previous object is deleted.
 6. `MAP_TILE_DISK` selects the local public disk or the named Laravel Cloud public bucket disk. The cell row stores the disk, object path, URL, checksum, size, source timestamp, and expiry.
 7. `/stats` reports processed tiles, job attempts, Overpass calls, average batch duration, and recent batches.
 

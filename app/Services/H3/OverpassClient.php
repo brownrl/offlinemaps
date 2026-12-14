@@ -11,7 +11,9 @@ use Throwable;
 
 class OverpassClient
 {
-    /** @return array{elements: array<int, array<string, mixed>>, osm_timestamp: ?string, response_bytes: int} */
+    public function __construct(private readonly OverpassXmlParser $parser) {}
+
+    /** @return array{elements: array<int, array{highway: string, geometry: array<int, array{0: float, 1: float}>}>, osm_timestamp: ?string, response_bytes: int} */
     public function fetch(MapProcessingBatch $batch, string $query): array
     {
         $key = config('maps.overpass.key');
@@ -27,20 +29,28 @@ class OverpassClient
             'status' => 'started',
             'started_at' => $startedAt,
         ]);
+        $responsePath = null;
 
         try {
+            $responsePath = tempnam(sys_get_temp_dir(), 'offlinemaps-overpass-');
+
+            if ($responsePath === false) {
+                throw new RuntimeException('Could not create a temporary Overpass response file.');
+            }
+
             $response = Http::asForm()
                 ->withHeaders([
                     'X-API-Key' => $key,
                     'User-Agent' => config('maps.overpass.user_agent'),
                 ])
+                ->withOptions(['sink' => $responsePath])
                 ->connectTimeout(10)
                 ->timeout((int) config('maps.overpass.timeout_seconds', 55))
                 ->post(config('maps.overpass.endpoint'), ['data' => $query]);
 
             $durationMs = (int) round((hrtime(true) - $started) / 1_000_000);
             $httpStatus = $response->status();
-            $responseBytes = strlen($response->body());
+            $responseBytes = (int) (filesize($responsePath) ?: 0);
 
             if (in_array($httpStatus, [429, 503], true)) {
                 $retryAfter = $this->retryAfterSeconds($response->header('Retry-After'));
@@ -70,27 +80,8 @@ class OverpassClient
                 throw new RuntimeException("Overpass.ch returned HTTP {$httpStatus}.");
             }
 
-            $data = $response->json();
-
-            if (! is_array($data) || isset($data['remark']) || ! isset($data['elements']) || ! is_array($data['elements'])) {
-                $message = is_string($data['remark'] ?? null)
-                    ? mb_substr($data['remark'], 0, 1000)
-                    : 'Overpass.ch returned an invalid response.';
-
-                $call->update([
-                    'status' => 'failed',
-                    'http_status' => $httpStatus,
-                    'response_bytes' => $responseBytes,
-                    'completed_at' => now(),
-                    'duration_ms' => $durationMs,
-                    'error_message' => $message,
-                ]);
-
-                throw new RuntimeException($message);
-            }
-
-            $osmTimestamp = data_get($data, 'osm3s.timestamp_osm_base');
-            $osmTimestamp = is_string($osmTimestamp) ? $osmTimestamp : null;
+            $parsed = $this->parser->parse($responsePath);
+            $osmTimestamp = $parsed['osm_timestamp'];
 
             $call->update([
                 'status' => 'succeeded',
@@ -102,7 +93,7 @@ class OverpassClient
             ]);
 
             return [
-                'elements' => is_array($data['elements'] ?? null) ? $data['elements'] : [],
+                'elements' => $parsed['elements'],
                 'osm_timestamp' => $osmTimestamp,
                 'response_bytes' => $responseBytes,
             ];
@@ -119,6 +110,10 @@ class OverpassClient
             }
 
             throw $exception;
+        } finally {
+            if (is_string($responsePath)) {
+                @unlink($responsePath);
+            }
         }
     }
 

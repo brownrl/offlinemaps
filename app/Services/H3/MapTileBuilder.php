@@ -93,13 +93,20 @@ class MapTileBuilder
             ], $boxes),
         ];
 
-        $highways = implode('|', array_keys(self::HIGHWAY_CLASSES));
-        $filters = [];
+        $highwayPattern = implode('|', array_keys(self::HIGHWAY_CLASSES));
+        $statements = [];
 
         foreach ($bounds['boxes'] as $box) {
-            $filters[] = sprintf(
-                '  way["highway"~"^(%s)$"](%.7f,%.7f,%.7f,%.7f);',
-                $highways,
+            $statements[] = sprintf(
+                'way["highway"~"^(%s)$"](%.7f,%.7f,%.7f,%.7f);',
+                $highwayPattern,
+                $bounds['south'],
+                $box['west'],
+                $bounds['north'],
+                $box['east'],
+            );
+            $statements[] = sprintf(
+                'out body geom(%.7f,%.7f,%.7f,%.7f);',
                 $bounds['south'],
                 $box['west'],
                 $bounds['north'],
@@ -109,21 +116,21 @@ class MapTileBuilder
 
         return [
             'bounds' => $bounds,
-            'query' => "[out:json][timeout:50];\n(\n".implode("\n", $filters)."\n);\nout body geom;\n",
+            'query' => "[out:xml][timeout:50];\n".implode("\n", $statements)."\n",
         ];
     }
 
     /**
      * @param  array<int, string>  $cellIds
-     * @param  array{elements: array<int, array<string, mixed>>}  $source
+     * @param  array{elements: array<int, array{highway: string, geometry: array<int, array{0: float, 1: float}>}>}  $source
      * @return array<string, string> Cell ID to zlib-compressed H3D1 file bytes.
      */
     public function build(array $cellIds, array $source, float $originLat, float $originLng): array
     {
-        $ways = $this->collectWays($source['elements'] ?? []);
-        $tiles = [];
         $boundaries = $this->grid->boundaries($cellIds);
         $centers = $this->grid->centers($cellIds);
+        $cellGeometry = [];
+        $recordsByCell = array_fill_keys($cellIds, []);
 
         foreach ($cellIds as $cellId) {
             $boundary = array_map(
@@ -136,70 +143,53 @@ class MapTileBuilder
             }
 
             $center = $centers[$cellId];
-            $cellOrigin = $this->project($center['lng'], $center['lat'], $originLat, $originLng);
-            $records = [];
+            $cellGeometry[$cellId] = [
+                'boundary' => $boundary,
+                'origin' => $this->project($center['lng'], $center['lat'], $originLat, $originLng),
+            ];
+        }
 
-            foreach ($ways as [$classId, $coordinates]) {
-                $line = array_map(
-                    fn (array $coordinate): array => $this->project($coordinate[0], $coordinate[1], $originLat, $originLng),
-                    $coordinates,
-                );
-                $line = $this->simplify($line, self::SIMPLIFY_METRES);
+        foreach ($source['elements'] ?? [] as $element) {
+            $highway = $element['highway'] ?? null;
+            $classId = is_string($highway) ? (self::HIGHWAY_CLASSES[$highway] ?? null) : null;
+            $geometry = $element['geometry'] ?? [];
 
-                foreach ($this->clipPolyline($line, $boundary) as $part) {
+            if (! is_int($classId) || ! is_array($geometry) || count($geometry) < 2) {
+                continue;
+            }
+
+            $line = array_map(
+                fn (array $coordinate): array => $this->project($coordinate[0], $coordinate[1], $originLat, $originLng),
+                $geometry,
+            );
+            $line = $this->simplify($line, self::SIMPLIFY_METRES);
+
+            foreach ($cellIds as $cellId) {
+                $cell = $cellGeometry[$cellId];
+
+                foreach ($this->clipPolyline($line, $cell['boundary']) as $part) {
                     if (count($part) < 2) {
                         continue;
                     }
 
-                    $records[] = [
+                    $recordsByCell[$cellId][] = [
                         'class_id' => $classId,
                         'points' => array_map(
-                            fn (array $point): array => [$point[0] - $cellOrigin[0], $point[1] - $cellOrigin[1]],
+                            fn (array $point): array => [$point[0] - $cell['origin'][0], $point[1] - $cell['origin'][1]],
                             $part,
                         ),
                     ];
                 }
             }
+        }
 
-            $tiles[$cellId] = $this->encoder->encode($cellId, $records);
+        $tiles = [];
+
+        foreach ($cellIds as $cellId) {
+            $tiles[$cellId] = $this->encoder->encode($cellId, $recordsByCell[$cellId]);
         }
 
         return $tiles;
-    }
-
-    /** @param array<int, array<string, mixed>> $elements */
-    private function collectWays(array $elements): array
-    {
-        $ways = [];
-
-        foreach ($elements as $element) {
-            if (($element['type'] ?? null) !== 'way') {
-                continue;
-            }
-
-            $classId = self::HIGHWAY_CLASSES[$element['tags']['highway'] ?? ''] ?? null;
-            $geometry = $element['geometry'] ?? [];
-
-            if ($classId === null || ! is_array($geometry) || count($geometry) < 2) {
-                continue;
-            }
-
-            $coordinates = [];
-
-            foreach ($geometry as $point) {
-                if (! isset($point['lon'], $point['lat']) || ! is_numeric($point['lon']) || ! is_numeric($point['lat'])) {
-                    continue;
-                }
-
-                $coordinates[] = [(float) $point['lon'], (float) $point['lat']];
-            }
-
-            if (count($coordinates) >= 2) {
-                $ways[] = [$classId, $coordinates];
-            }
-        }
-
-        return $ways;
     }
 
     /** @return array{float, float} */

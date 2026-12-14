@@ -93,9 +93,10 @@ class ProcessH3Batch implements ShouldQueue
                 'query_hash' => hash('sha256', $queryPlan['query']),
             ])->save();
 
-            // The OSM response is kept in memory only; no source extract is written to disk.
+            // OverpassClient removes the temporary source response after parsing it.
             $source = $overpass->fetch($batch, $queryPlan['query']);
             $tileBytesByCell = $builder->build($cellIds, $source, $origin['lat'], $origin['lng']);
+            unset($source['elements']);
             $diskName = (string) config('maps.tile_disk', 'public');
             $disk = Storage::disk($diskName);
             $generatedAt = now();
