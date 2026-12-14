@@ -32,8 +32,6 @@ class ProcessH3Batch implements ShouldQueue
 
     public array $backoff = [60, 300, 900];
 
-    public bool $afterCommit = true;
-
     public function __construct(public readonly int $batchId) {}
 
     /** @return array<int, WithoutOverlapping> */
