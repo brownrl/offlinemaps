@@ -149,7 +149,7 @@ class H3Grid
             ->timeout(10)
             ->run([
                 (string) config('maps.node_binary', 'node'),
-                base_path('scripts/h3-bridge.mjs'),
+                base_path('scripts/h3-bridge.bundle.mjs'),
             ]);
 
         if (! $process->successful()) {
