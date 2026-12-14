@@ -1,0 +1,168 @@
+# Offline Map Tile Service
+
+**Status:** Working design note for review. The H3 resolution 7 and grouped Overpass query approach are the current prototype direction; no Laravel tile-generation pipeline has been implemented yet.
+
+## Purpose
+
+This Laravel application will gradually prepare and serve compact offline map cells for a simple cycling and hiking device. The device asks for cells as it travels, stores received files on its SD card, and builds up a local history of visited areas. The initial service is personal scale, likely one device and perhaps a few; it reuses prepared cells and generates missing ones on demand instead of prebuilding a continent.
+
+The first implementation is server-side. The device is expected to be a LilyGO T5 e-ink board, so the map should remain a small, high-contrast line drawing that is inexpensive to transfer, store, decode, and refresh.
+
+## Product and map goals
+
+- Show streets, roads, cycling paths, and walking paths that help the rider recognize junctions and nearby route choices. Include useful branches near the rider; the base map should not be limited to the GPX route itself.
+- Omit general points of interest, building names, and street names from the initial scope. Town or village labels may be useful in the overview later.
+- The current map-style direction excludes motorways and trunk roads. The exact OSM classes to keep still need to be written down when the tile style is implemented.
+- Keep the GPX route or recorded track visible even when the base-map cell is missing. Draw the base map when it arrives.
+- The expected normal screen view covers roughly 200–300 metres. A fixed overview of roughly 4–5 kilometres is being considered, with an automatic return to the normal view after about 10 seconds. These are device interaction assumptions to confirm on hardware.
+- H3 cell resolution controls the geographic size of a cache cell; it does not control road detail or screen zoom. The device may display only part of one H3 cell or need several cells for one view. The hexagons are storage and delivery units, not shapes to draw on screen.
+
+## Current design direction
+
+- Use an H3 cell ID at resolution 7 as the working cache unit for the first prototype. This is a starting point to validate against the device’s screen, storage, and movement patterns.
+- Store metadata for each individual cell in PostgreSQL. Store each completed binary cell as a file, not in a database BLOB.
+- Use Overpass.ch to fetch OSM data in grouped requests. A batch can cover multiple pending H3 cells with one query; then the server clips the returned geometry and writes separate cell files.
+- Keep one to two years as the initial tile freshness range to evaluate. Retain a compatible old tile while a refresh runs.
+- Use a local filesystem disk during development. For Laravel Cloud, use its S3-compatible Object Storage bucket for tile files and PostgreSQL for cell and batch metadata. Laravel’s Storage abstraction supports the local-to-object-storage switch.
+- Generate cells on demand. A device request warms the requested cell and, at most, its immediate neighbor ring. Jobs must not recursively request another neighbor ring.
+
+## H3 cells and the 5-kilometre view
+
+A latitude/longitude is mapped to the H3 cell containing that point at the chosen resolution. Neighbor lookup is then done by H3 cell ID. Resolution 7 describes cell scale, not a map-detail level: a cell can contain all selected road and path features, regardless of which fixed screen view is active.
+
+The local seven-cell prototype used a resolution 7 center cell plus its six immediate neighbors. Their combined cell area was about 31.17 km², and their enclosing query bounds were about 7.03 × 6.82 km. Thus a seven-cell ring is not a precise 5 × 5 km square or a guaranteed 5-kilometre view. The visible overview should be drawn from whichever cells intersect the screen bounds. H3 cell areas and shapes vary somewhat by location.
+
+Clip or otherwise split line geometry at H3 boundaries, with a small shared edge allowance if needed, so a road crossing between cells does not look broken when neighboring files are displayed together.
+
+## Request and generation flow
+
+1. The device requests a specific H3 cell.
+2. Laravel checks the cell record and file. A fresh ready file is returned immediately.
+3. On a real device request, Laravel also checks the immediate neighbors. It queues the requested cell at higher priority and missing or expired neighbors at lower priority. Neighbor jobs do not expand the ring again.
+4. Laravel deduplicates the pending cells and groups nearby work into a map-data batch. A batch describes the set of cells and one Overpass query area.
+5. One serialized Overpass request fetches the selected OSM features for the batch. The result is clipped into individual H3 cell geometries, simplified, encoded, compressed, validated, and stored as separate tile files. All cells from the fetch should record the same OSM data timestamp.
+6. Each cell record is marked ready only after its new file has been written and validated. Later requests reuse that file without querying Overpass again.
+
+A batch may produce more cell files than the device asked for directly. This is intentional: it amortizes one Overpass request across the requested cell and its pending neighbors. When two pending groups overlap, reuse or join the existing batch where practical instead of fetching the same area again.
+
+## Overpass query budget and batching
+
+The Overpass.ch Free plan currently publishes these limits: 10,000 requests per month, 30 requests per minute, one parallel query, up to 60 seconds per query, and a 256 MiB maximum query-memory setting. Check the provider’s current plan before launch because limits can change. Overpass.ch documents HTTP 429 responses for rate, concurrency, and monthly-quota limits, plus HTTP 503 when the service is busy. Respect the returned Retry-After value on rate-limited or busy responses.
+
+These limits make batching and de-duplication part of the service design:
+
+- Use a single shared Overpass request lane across all queue workers and application instances. A single-worker queue or a shared lock/semaphore can enforce the one-request limit. A per-job unique ID alone does not prevent different batches from running concurrently.
+- Keep Overpass network fetches serialized. Local clipping, simplification, encoding, and storage of the fetched batch may run independently after the response is received.
+- Prefer one bounding-box query around a group of pending cells as the initial approach. It may include some area outside the hexagons, but one result can be clipped into all member cells.
+- Overpass QL also supports polygon selection, so an individual cell or a sparse batch can use polygon geometry if that materially reduces returned data. Polygon selection does not remove the need to clip ways locally; line features can cross cell boundaries, and a way may extend beyond the selected area.
+- Filter by the needed OSM feature classes in the query. Keep batch size bounded so a dense area does not exceed the query time, memory, or response-size limits. Split an oversized batch and retry smaller pieces.
+- Do not query again for a healthy cell with the current source, style, and format versions. Reuse prepared results, merge overlapping queued work, and record provider usage and failures so monthly usage is visible.
+- Back off on 429 and 503 responses, honor Retry-After, and avoid rapid repeated polling from the device. If a batch is waiting for provider capacity, leave it queued and return an appropriate retry hint.
+- Keep the Overpass.ch API key in server-side environment configuration. Never include it in firmware, tile files, client responses, or logs.
+
+If this service grows beyond a small personal workload or needs more predictable generation capacity, evaluate processing regional PBF extracts or a prepared PostGIS dataset locally instead of relying on a hosted Overpass request for each new area.
+
+## HTTP response proposal
+
+| Situation | Response | Meaning |
+| --- | --- | --- |
+| Requested tile is ready and fresh | 200 OK with the binary tile | The device can store and use the cell. |
+| A compatible tile exists but is expired and refreshing | 200 OK with the existing binary tile and its generation time | The device can use the previous cell while the refresh runs. |
+| Requested tile has never been built and is queued or processing | 202 Accepted with status information and a retry hint | Work is queued or underway; no tile is ready yet. |
+| A separate POST creates a durable tile-request resource | 201 Created with a Location for that request | Use only if we choose to model requests as resources. It is not needed for a tile GET. |
+
+For 202, return a Retry-After header and, if useful, a status URL. Set the hint from queue and provider state rather than permanently hard-coding a two-minute wait. Repeated checks for the same cell should reuse existing queued or running work. A ready requested cell should be returned without waiting for its neighbors.
+
+## Database records, batches, and job safety
+
+Keep a database row for each H3 cell. Candidate cell fields:
+
+- H3 cell ID and resolution
+- processing state, such as queued, processing, ready, or failed
+- object-storage disk and key, checksum, and size when ready
+- OSM data timestamp or source snapshot identifier
+- tile-format and map-style versions
+- created_at and updated_at
+- generated_at and expires_at
+- last_requested_at
+- processing start time and a brief failure reason when relevant
+
+A separate batch record is useful for tracking the grouped query and avoiding duplicate fetches. It can hold the query area or stable query signature, member cell IDs, status, attempt count, OSM timestamp, and provider response details. Do not store large OSM responses or binary tiles in PostgreSQL.
+
+Use unique cell identity for the H3 ID plus the source-data, format, and style versions. Protect both cell creation and batch dispatch from races so simultaneous requests do not create duplicate jobs. Keep tile availability distinct from refresh-job state: an expired tile can remain available while its replacement is queued or running.
+
+Use generated_at or expires_at to determine age. updated_at describes the database record’s latest change and can advance when a job starts or fails; it should not reset the freshness lifetime.
+
+## Storage and freshness
+
+Use PostgreSQL for state and metadata, and file/object storage for tile binaries.
+
+- Local development: Laravel local filesystem disk.
+- Laravel Cloud deployment: Laravel Cloud Object Storage, an S3-compatible service powered by Cloudflare R2. Keep the bucket private and serve authorized tile responses through Laravel unless a later device-delivery design calls for short-lived URLs.
+- Use Laravel’s Storage facade so the application can select the appropriate disk through environment configuration.
+- Write a new versioned object, validate it, and only then update the cell record to point at it. Keep the old compatible object available until replacement succeeds.
+- Record a checksum and byte size to support integrity checks and device caching.
+
+The initial freshness policy to evaluate is one to two years per generated cell. An expired cell with a compatible old file remains usable while a refresh runs. If the tile format changes incompatibly, the old tile is not a valid fallback for a device that cannot read it.
+
+## Tile contents and binary format
+
+The target is compact vector line data, not rendered raster map tiles. Keep the payload suitable for a slow-refresh e-ink display and modest device CPU:
+
+- Selected streets, roads, and cycling or walking paths, classified by importance
+- Branches and nearby alternatives that help the rider recognize an intersection or path split
+- Enough geometry for the normal view and fixed overview, with simplification or filtering appropriate to each
+- Optional town or village labels in the overview, if their value justifies the extra bytes
+
+Street names, building names, and general points of interest are out of scope for the first version. H3 does not require any particular binary encoding. The existing LZM work and OpenTrailPaper’s EBM format are references; a small purpose-built format remains an option. General-purpose PMTiles, MVT, or MLT-style stacks currently look more complex than this embedded display needs, so they are not the default direction unless they provide a concrete benefit. No production format has been selected.
+
+## Prototype evidence
+
+The separate local demo queried one bounding box for a resolution 7 center cell and its six neighbors, then clipped the response into seven files. In that Nieuwrode sample:
+
+- Overpass JSON response: about 1.67 MB
+- Selected ways: 2,940
+- Seven uncompressed prototype binary files: about 33.5 KB total
+- Seven zlib-compressed files: about 23.1 KB total, roughly 2.7–4.4 KB per cell
+- Initial fetch plus conversion: about 3.5 seconds; converting the cached response for all seven cells: about 0.3 seconds
+
+These figures are a small-area prototype measurement, not a global size or performance guarantee. The demo used an experimental H3D1 binary with zlib and a single simplification setting; it did not implement LZM, EBM, town labels, or a finished pair of screen-specific levels of detail. The separate local demo directory contains the build script and tile-size report; it is outside this Laravel repository.
+
+## First Laravel implementation scope
+
+When implementation starts, keep the first server-side milestone focused on:
+
+1. A migration and model for per-cell state, versions, timestamps, expiry, and file metadata.
+2. A batch record and coordinator that groups nearby pending cells and de-duplicates overlapping work.
+3. A server-side Overpass client with one shared concurrency gate, query accounting, bounded batches, Retry-After handling, and safe backoff.
+4. An API contract for retrieving one cell and reporting queued or processing work.
+5. Queue jobs that fetch one grouped OSM area, then create separate versioned cell files; prioritize the requested cell over prefetched neighbors.
+6. A persistent storage disk abstraction, local for development and Laravel Cloud Object Storage in deployment.
+7. Idempotency, duplicate-job protection, safe file replacement, checksums, and failure recording.
+
+Device firmware, Bluetooth or Wi-Fi transfer code, SD-card indexing and eviction, map drawing, zoom controls, and route/track overlays remain a later workstream. Keep the API behavior compatible with the device showing its route or track while a base-map cell is pending.
+
+## Decisions still to make
+
+- What exact OSM highway, path, and access tags should the first map style include?
+- Which binary encoding should be used or adapted: LZM, EBM, or a small purpose-built format?
+- Should the file carry two simplified detail levels, or should the device select features from one geometry set?
+- What batch size and short coalescing window balance request latency, Overpass cost, and query size?
+- Should the first data source remain Overpass.ch, and at what usage level should a regional PBF or PostGIS pipeline replace it?
+- Should freshness be one year, two years, or configurable by region/source?
+- What device authentication and tile-cache validation protocol should the API use?
+- How should OSM attribution and ODbL obligations appear in the device and service?
+
+## References
+
+- [Overpass.ch plans and limits](https://overpass.ch/pricing)
+- [Overpass.ch API documentation, errors, and caching](https://overpass.ch/docs)
+- [Overpass QL bounding-box and polygon filters](https://wiki.openstreetmap.org/wiki/Overpass_API/Overpass_QL)
+- [H3 resolution statistics](https://h3geo.org/docs/core-library/restable/)
+- [Laravel Cloud Object Storage](https://laravel.com/cloud/docs/resources/object-storage)
+- [Laravel Cloud resources](https://laravel.com/cloud/app-resources)
+- [Laravel 13 file storage](https://laravel.com/php/docs/13.x/filesystem)
+- [OpenStreetMap copyright and attribution](https://www.openstreetmap.org/copyright)
+- [OpenTrailPaper source and EBM map-tile overview](https://github.com/RaemondBW/OpenTrailPaper)
+- [OpenTrailPaper setup and map-tile workflow](https://opentrailpaper.com/setup.html)
+- [OpenStreetMap standard rendered-tile usage policy](https://operations.osmfoundation.org/policies/tiles/)
