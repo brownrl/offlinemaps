@@ -111,7 +111,7 @@ Use PostgreSQL for state and metadata, and file/object storage for tile binaries
 - Local development: Laravel local filesystem disk.
 - Laravel Cloud deployment: Laravel Cloud Object Storage, an S3-compatible service powered by Cloudflare R2. Keep the bucket private and serve authorized tile responses through Laravel unless a later device-delivery design calls for short-lived URLs.
 - Use Laravel’s Storage facade so the application can select the appropriate disk through environment configuration.
-- Write each cell to `tiles/res{resolution}/{cell}/tile.h3d.zlib`, overwriting that object on regeneration. The URL includes the checksum as a query parameter for cache invalidation.
+- Write each cell to `tiles/{cell}.h3d.zlib`, overwriting that object on regeneration. The public URL is determined by the cell ID and the storage base URL.
 - Record a checksum and byte size to support integrity checks and device caching.
 
 The initial freshness policy to evaluate is one to two years per generated cell. An expired cell with a compatible old file remains usable while a refresh runs. If the tile format changes incompatibly, the old tile is not a valid fallback for a device that cannot read it.

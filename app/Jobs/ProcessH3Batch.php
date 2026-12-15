@@ -115,8 +115,7 @@ class ProcessH3Batch implements ShouldQueue
             $preparedCells = [];
 
             foreach ($tileBytesByCell as $cellId => $bytes) {
-                $path = trim((string) config('maps.tile_directory', 'tiles'), '/').'/res'
-                    .(int) config('maps.resolution', 7)."/{$cellId}/tile.h3d.zlib";
+                $path = trim((string) config('maps.tile_directory', 'tiles'), '/')."/{$cellId}.h3d.zlib";
                 $sha256 = hash('sha256', $bytes);
                 $url = $disk->url($path);
 
@@ -126,7 +125,7 @@ class ProcessH3Batch implements ShouldQueue
 
                 $preparedCells[$cellId] = [
                     'path' => $path,
-                    'url' => $url.(str_contains($url, '?') ? '&' : '?').'v='.$sha256,
+                    'url' => $url,
                     'size' => strlen($bytes),
                     'sha256' => $sha256,
                     'bytes' => $bytes,
