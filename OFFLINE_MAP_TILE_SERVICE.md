@@ -118,7 +118,7 @@ The initial freshness policy to evaluate is one to two years per generated cell.
 
 ## Tile contents and binary format
 
-The first implementation writes the prototype `H3D1+zlib` vector line format. It stores one class byte and delta-encoded local metre coordinates per clipped line segment, compressed with zlib. This matches the separate Python size demo and remains provisional until the firmware decoder is exercised. Keep the payload suitable for a slow-refresh e-ink display and modest device CPU:
+The current implementation writes `H3D2+zlib` vector line tiles. The header stores the H3 index and the cell center latitude and longitude as signed, little-endian integers in degrees multiplied by 10,000,000. Each clipped segment stores a class byte and delta-encoded local metre coordinates. The device projects its GPS position relative to the cell center and uses that offset to center the view on the rider. Tiles with the earlier format are regenerated on request. The object filename stays the same. Keep the payload suitable for a slow-refresh e-ink display and modest device CPU:
 
 - Selected streets, roads, and cycling or walking paths, classified by importance
 - Branches and nearby alternatives that help the rider recognize an intersection or path split
@@ -156,14 +156,14 @@ The initial server-side milestone is implemented in this repository:
 1. `H3Cell`, `MapProcessingBatch`, and `OverpassCall` models record cell lifecycle, batch attempts, and provider calls.
 2. The `/map` endpoint validates coordinates, indexes resolution 7, warms one neighbor ring, and queues the missing cells from that request in a request-scoped batch.
 3. Queue middleware serializes Overpass work with a shared cache lock. Provider 429 and 503 responses honor `Retry-After`; other failures retry with backoff.
-4. The worker fetches one bounding-box query per batch, clips and simplifies road lines into H3 cells, encodes H3D1, compresses it, and overwrites the fixed tile file for each cell.
+4. The worker fetches one bounding-box query per batch, clips and simplifies road lines into H3 cells, encodes H3D2, compresses it, and overwrites the fixed tile file for each cell.
 5. The Overpass XML is temporarily streamed to disk to avoid holding a second full response in memory. The file is deleted after parsing; the cell metadata records the new checksum after the tile is written.
 6. `MAP_TILE_DISK` selects the local public disk or the named Laravel Cloud public bucket disk. The cell row stores the disk, object path, URL, checksum, size, source timestamp, and expiry.
 7. `/stats` reports processed tiles, job attempts, Overpass calls, average batch duration, and recent batches.
 
 H3 indexing, neighbor disks, cell centers, and exact cell boundaries use Uber's `h3-js` package through the standalone `scripts/h3-bridge.bundle.mjs`. It is built from `scripts/h3-bridge.mjs` with `npm run build:h3`, then committed so Laravel Cloud does not need `node_modules` at runtime. Rebuild the bundle whenever the source bridge or H3 package version changes. PHP invokes the bundle with Laravel's process API; `MAP_NODE_BINARY` can override the `node` executable name. This avoids PHP FFI and keeps the H3 calculations exact around pentagons and icosahedron face boundaries. The bridge handles small JSON requests only and does not persist data. The bundled dependency's Apache license is in `licenses/h3-js-LICENSE.txt`.
 
-Device firmware, Bluetooth or Wi-Fi transfer code, SD-card indexing and eviction, map drawing, zoom controls, and route/track overlays remain a later workstream. Keep the API behavior compatible with the device showing its route or track while a base-map cell is pending.
+The emulator prototype downloads tiles over Wi-Fi, saves them to the TF card, and draws them around the current GPS position. It redraws after approximately 15 metres of movement. SD-card indexing and eviction, zoom controls, and route/track overlays remain future work. Keep the API behavior compatible with the device showing its route or track while a base-map cell is pending.
 
 ## Decisions still to make
 
@@ -172,7 +172,7 @@ Device firmware, Bluetooth or Wi-Fi transfer code, SD-card indexing and eviction
 - What device authentication and tile-cache validation protocol should the API use?
 - How should OSM attribution and ODbL obligations appear in the device and service?
 - Should separately mapped carriageways or parallel paths be combined for display after visual review?
-- Does the H3D1 decoder and the chosen one-ring coverage work well on the LilyGO T5 at both device zoom settings?
+- Does the H3D2 decoder and the chosen one-ring coverage work well on the LilyGO T5 at both device zoom settings?
 
 ## References
 

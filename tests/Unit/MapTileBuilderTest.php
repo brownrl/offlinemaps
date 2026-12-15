@@ -72,7 +72,7 @@ class MapTileBuilderTest extends TestCase
             ->once()
             ->with($cellId, Mockery::on(fn (array $records): bool => count($records) === 1
                 && $records[0]['class_id'] === 3
-                && count($records[0]['points']) === 2))
+                && count($records[0]['points']) === 2), ['lat' => 50.846, 'lng' => 4.350])
             ->andReturn('tile-bytes');
 
         $builder = new MapTileBuilder($grid, $encoder);

@@ -121,7 +121,7 @@ class MapTileBuilder
     /**
      * @param  array<int, string>  $cellIds
      * @param  array{elements: array<int, array{highway: string, geometry: array<int, array{0: float, 1: float}>}>}  $source
-     * @return array<string, string> Cell ID to zlib-compressed H3D1 file bytes.
+     * @return array<string, string> Cell ID to zlib-compressed H3D2 file bytes.
      */
     public function build(array $cellIds, array $source, float $originLat, float $originLng): array
     {
@@ -184,7 +184,7 @@ class MapTileBuilder
         $tiles = [];
 
         foreach ($cellIds as $cellId) {
-            $tiles[$cellId] = $this->encoder->encode($cellId, $recordsByCell[$cellId]);
+            $tiles[$cellId] = $this->encoder->encode($cellId, $recordsByCell[$cellId], $centers[$cellId]);
         }
 
         return $tiles;

@@ -6,7 +6,7 @@ return [
     'tile_disk' => env('MAP_TILE_DISK', env('FILESYSTEM_DISK', 'public')),
     'tile_directory' => env('MAP_TILE_DIRECTORY', 'tiles'),
     'node_binary' => env('MAP_NODE_BINARY', 'node'),
-    'format_version' => 1,
+    'format_version' => 2,
     'style_version' => 2,
     'stats_reset_token' => env('MAP_STATS_RESET_TOKEN'),
     'retry_after_seconds' => 120,

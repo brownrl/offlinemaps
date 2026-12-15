@@ -127,7 +127,7 @@ class MapCellService
                 $cellIds,
             ),
             'retry_after_seconds' => $retryAfter,
-            'tile_format' => 'H3D1+zlib',
+            'tile_format' => 'H3D2+zlib',
             'attribution' => '© OpenStreetMap contributors',
         ];
 

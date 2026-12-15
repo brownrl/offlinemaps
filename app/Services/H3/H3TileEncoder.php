@@ -6,22 +6,27 @@ use RuntimeException;
 
 class H3TileEncoder
 {
-    /** @param array<int, array{class_id: int, points: array<int, array{0: float, 1: float}>}> $records */
-    public function encode(string $cellId, array $records): string
+    /**
+     * @param  array<int, array{class_id: int, points: array<int, array{0: float, 1: float}>}>  $records
+     * @param  array{lat: float, lng: float}  $center
+     */
+    public function encode(string $cellId, array $records, array $center): string
     {
         if (count($records) > 65_535) {
-            throw new RuntimeException("Tile {$cellId} has too many segments for H3D1.");
+            throw new RuntimeException("Tile {$cellId} has too many segments for H3D2.");
         }
 
         $cell = hexdec($cellId);
-        $payload = 'H3D1'.pack('C', (int) config('maps.resolution', 7));
-        $payload .= pack('P', $cell).pack('v', count($records));
+        $payload = 'H3D2'.pack('C', (int) config('maps.resolution', 7));
+        $payload .= pack('P', $cell);
+        $payload .= pack('V2', (int) round($center['lat'] * 10_000_000), (int) round($center['lng'] * 10_000_000));
+        $payload .= pack('v', count($records));
 
         foreach ($records as $record) {
             $points = $record['points'];
 
             if (count($points) > 65_535) {
-                throw new RuntimeException("A segment in tile {$cellId} has too many points for H3D1.");
+                throw new RuntimeException("A segment in tile {$cellId} has too many points for H3D2.");
             }
 
             $payload .= pack('Cv', $record['class_id'], count($points));
@@ -47,7 +52,7 @@ class H3TileEncoder
         $compressed = gzcompress($payload, 9);
 
         if ($compressed === false) {
-            throw new RuntimeException("Could not compress H3D1 tile {$cellId}.");
+            throw new RuntimeException("Could not compress H3D2 tile {$cellId}.");
         }
 
         return $compressed;
