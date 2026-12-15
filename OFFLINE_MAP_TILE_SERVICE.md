@@ -71,6 +71,7 @@ If this service grows beyond a small personal workload or needs more predictable
 - Each request creates at most one batch from the missing or expired cells in its requested cell and six immediate neighbors. Separate requests are never merged, even if they are nearby. Cells already queued or processing are not queued again. One queue job makes one Overpass request for its batch and never expands its neighbor ring.
 - The response is JSON. It includes the requested cell, statuses and public tile URLs for cells that are ready, the H3D1+zlib format identifier, OpenStreetMap attribution, and a retry hint when generation is pending.
 - `GET /stats` displays tile-bearing cell count, queued and failed cells, total queue job attempts, Overpass.ch call attempts, average batch processing time, and recent batch details. It is currently unauthenticated like the map route.
+- The stats page can truncate `h3_cells` with `MAP_STATS_RESET_TOKEN`. Enter the token in the reset form and confirm. Active batches are cancelled; old jobs cannot repopulate the cleared cells. Stored tile objects and batch/Overpass history are retained. The next map requests generate new cells.
 
 ## HTTP response behavior
 

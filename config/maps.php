@@ -8,6 +8,7 @@ return [
     'node_binary' => env('MAP_NODE_BINARY', 'node'),
     'format_version' => 1,
     'style_version' => 2,
+    'stats_reset_token' => env('MAP_STATS_RESET_TOKEN'),
     'retry_after_seconds' => 120,
     'overpass' => [
         'endpoint' => env('OVERPASS_CH_ENDPOINT', 'https://api.overpass.ch/v1/interpreter'),

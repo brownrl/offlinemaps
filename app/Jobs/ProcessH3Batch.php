@@ -47,9 +47,21 @@ class ProcessH3Batch implements ShouldQueue
     public function handle(OverpassClient $overpass, MapTileBuilder $builder, H3Grid $grid): void
     {
         $batch = DB::transaction(function (): ?MapProcessingBatch {
+            $batch = MapProcessingBatch::query()->find($this->batchId);
+            if ($batch === null) {
+                return null;
+            }
+
+            $cells = H3Cell::query()->whereIn('h3_index', $batch->cell_ids ?? [])
+                ->where('map_processing_batch_id', $this->batchId)
+                ->lockForUpdate()->get();
+            if ($cells->isEmpty()) {
+                return null;
+            }
+
             $batch = MapProcessingBatch::query()->lockForUpdate()->find($this->batchId);
 
-            if ($batch === null || in_array($batch->status, ['complete', 'failed'], true)) {
+            if ($batch === null || ! in_array($batch->status, ['queued', 'processing'], true)) {
                 return null;
             }
 
@@ -62,7 +74,8 @@ class ProcessH3Batch implements ShouldQueue
             ])->save();
 
             H3Cell::query()
-                ->whereIn('h3_index', $batch->cell_ids ?? [])
+                ->whereIn('h3_index', $cells->pluck('h3_index'))
+                ->where('map_processing_batch_id', $batch->id)
                 ->update([
                     'status' => 'processing',
                     'processing_started_at' => now(),
@@ -127,13 +140,22 @@ class ProcessH3Batch implements ShouldQueue
             }
 
             $durationMs = (int) round((hrtime(true) - $processingStarted) / 1_000_000);
-            $oldPaths = DB::transaction(function () use ($batch, $preparedCells, $source, $diskName, $durationMs): array {
+            $oldPaths = DB::transaction(function () use ($batch, $preparedCells, $source, $diskName, $durationMs): ?array {
+                $cells = H3Cell::query()->whereIn('h3_index', array_keys($preparedCells))
+                    ->where('map_processing_batch_id', $batch->id)
+                    ->lockForUpdate()->get()->keyBy('h3_index');
                 $lockedBatch = MapProcessingBatch::query()->lockForUpdate()->findOrFail($batch->id);
+
+                if ($lockedBatch->status !== 'processing' || $cells->count() !== count($preparedCells)
+                    || array_diff(array_keys($preparedCells), $cells->keys()->all()) !== []) {
+                    return null;
+                }
+
                 $oldPaths = [];
                 $expiresAt = now()->addYears((int) config('maps.freshness_years', 2));
 
                 foreach ($preparedCells as $cellId => $tile) {
-                    $cell = H3Cell::query()->lockForUpdate()->findOrFail($cellId);
+                    $cell = $cells->get($cellId);
 
                     if ($cell->tile_path !== null && $cell->tile_disk === $diskName) {
                         $oldPaths[] = $cell->tile_path;
@@ -170,12 +192,29 @@ class ProcessH3Batch implements ShouldQueue
                 return $oldPaths;
             });
 
+            if ($oldPaths === null) {
+                foreach ($writtenPaths as $path) {
+                    $disk->delete($path);
+                }
+
+                return;
+            }
+
             foreach (array_unique($oldPaths) as $oldPath) {
                 $disk->delete($oldPath);
             }
         } catch (OverpassDeferredException $exception) {
             $durationMs = (int) round((hrtime(true) - $processingStarted) / 1_000_000);
-            DB::transaction(function () use ($batch, $exception, $durationMs): void {
+            $shouldRetry = DB::transaction(function () use ($batch, $exception, $durationMs): bool {
+                $cells = H3Cell::query()->whereIn('h3_index', $batch->cell_ids ?? [])
+                    ->where('map_processing_batch_id', $batch->id)
+                    ->lockForUpdate()->get();
+                $lockedBatch = MapProcessingBatch::query()->lockForUpdate()->findOrFail($batch->id);
+
+                if ($lockedBatch->status !== 'processing' || $cells->isEmpty()) {
+                    return false;
+                }
+
                 MapProcessingBatch::query()->whereKey($batch->id)->update([
                     'status' => 'queued',
                     'processing_time_ms' => $durationMs,
@@ -183,23 +222,26 @@ class ProcessH3Batch implements ShouldQueue
                     'updated_at' => now(),
                 ]);
 
-                H3Cell::query()
-                    ->where('map_processing_batch_id', $batch->id)
-                    ->update([
-                        'status' => DB::raw("CASE WHEN tile_path IS NULL THEN 'queued' ELSE 'ready' END"),
+                foreach ($cells as $cell) {
+                    $cell->forceFill([
+                        'status' => $cell->hasCurrentTile() ? 'ready' : 'queued',
                         'processing_started_at' => null,
-                        'updated_at' => now(),
-                    ]);
+                    ])->save();
+                }
+
+                return true;
             });
 
-            $this->release($exception->retryAfterSeconds);
+            if ($shouldRetry) {
+                $this->release($exception->retryAfterSeconds);
+            }
         } catch (Throwable $exception) {
             foreach ($writtenPaths as $path) {
                 Storage::disk((string) config('maps.tile_disk', 'public'))->delete($path);
             }
 
             $durationMs = (int) round((hrtime(true) - $processingStarted) / 1_000_000);
-            MapProcessingBatch::query()->whereKey($batch->id)->update([
+            MapProcessingBatch::query()->whereKey($batch->id)->where('status', 'processing')->update([
                 'processing_time_ms' => $durationMs,
                 'error_message' => mb_substr($exception->getMessage(), 0, 2000),
                 'updated_at' => now(),
@@ -218,6 +260,15 @@ class ProcessH3Batch implements ShouldQueue
         }
 
         DB::transaction(function () use ($batch, $exception): void {
+            $cells = H3Cell::query()->whereIn('h3_index', $batch->cell_ids ?? [])
+                ->where('map_processing_batch_id', $batch->id)
+                ->lockForUpdate()->get();
+            $lockedBatch = MapProcessingBatch::query()->lockForUpdate()->findOrFail($batch->id);
+
+            if ($lockedBatch->status === 'cancelled' || $cells->isEmpty()) {
+                return;
+            }
+
             MapProcessingBatch::query()->whereKey($batch->id)->update([
                 'status' => 'failed',
                 'finished_at' => now(),
@@ -225,18 +276,15 @@ class ProcessH3Batch implements ShouldQueue
                 'updated_at' => now(),
             ]);
 
-            H3Cell::query()
-                ->where('map_processing_batch_id', $batch->id)
-                ->get()
-                ->each(function (H3Cell $cell) use ($exception): void {
-                    $cell->forceFill([
-                        'status' => $cell->hasCurrentTile() ? 'ready' : 'failed',
-                        'map_processing_batch_id' => null,
-                        'processing_started_at' => null,
-                        'retry_after_at' => now()->addHour(),
-                        'error_message' => mb_substr($exception->getMessage(), 0, 2000),
-                    ])->save();
-                });
+            $cells->each(function (H3Cell $cell) use ($exception): void {
+                $cell->forceFill([
+                    'status' => $cell->hasCurrentTile() ? 'ready' : 'failed',
+                    'map_processing_batch_id' => null,
+                    'processing_started_at' => null,
+                    'retry_after_at' => now()->addHour(),
+                    'error_message' => mb_substr($exception->getMessage(), 0, 2000),
+                ])->save();
+            });
         });
     }
 }

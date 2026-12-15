@@ -12,6 +12,7 @@ class StatsController extends Controller
     public function __invoke(): View
     {
         return view('stats', [
+            'canReset' => filled(config('maps.stats_reset_token')),
             'processedCells' => H3Cell::query()->whereNotNull('tile_path')->count(),
             'queuedCells' => H3Cell::query()->where('status', 'queued')->count(),
             'failedCells' => H3Cell::query()->where('status', 'failed')->count(),
