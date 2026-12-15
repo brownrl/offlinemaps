@@ -111,7 +111,7 @@ Use PostgreSQL for state and metadata, and file/object storage for tile binaries
 - Local development: Laravel local filesystem disk.
 - Laravel Cloud deployment: Laravel Cloud Object Storage, an S3-compatible service powered by Cloudflare R2. Keep the bucket private and serve authorized tile responses through Laravel unless a later device-delivery design calls for short-lived URLs.
 - Use Laravel’s Storage facade so the application can select the appropriate disk through environment configuration.
-- Write a new versioned object, validate it, and only then update the cell record to point at it. Keep the old compatible object available until replacement succeeds.
+- Write each cell to `tiles/res{resolution}/{cell}/tile.h3d.zlib`, overwriting that object on regeneration. The URL includes the checksum as a query parameter for cache invalidation.
 - Record a checksum and byte size to support integrity checks and device caching.
 
 The initial freshness policy to evaluate is one to two years per generated cell. An expired cell with a compatible old file remains usable while a refresh runs. If the tile format changes incompatibly, the old tile is not a valid fallback for a device that cannot read it.
@@ -156,8 +156,8 @@ The initial server-side milestone is implemented in this repository:
 1. `H3Cell`, `MapProcessingBatch`, and `OverpassCall` models record cell lifecycle, batch attempts, and provider calls.
 2. The `/map` endpoint validates coordinates, indexes resolution 7, warms one neighbor ring, and queues the missing cells from that request in a request-scoped batch.
 3. Queue middleware serializes Overpass work with a shared cache lock. Provider 429 and 503 responses honor `Retry-After`; other failures retry with backoff.
-4. The worker fetches one bounding-box query per batch, clips and simplifies road lines into H3 cells, encodes H3D1, compresses it, and stores versioned tile files.
-5. The Overpass XML is temporarily streamed to disk to avoid holding a second full response in memory. The file is deleted after parsing; a successful tile replacement updates cell metadata before the previous object is deleted.
+4. The worker fetches one bounding-box query per batch, clips and simplifies road lines into H3 cells, encodes H3D1, compresses it, and overwrites the fixed tile file for each cell.
+5. The Overpass XML is temporarily streamed to disk to avoid holding a second full response in memory. The file is deleted after parsing; the cell metadata records the new checksum after the tile is written.
 6. `MAP_TILE_DISK` selects the local public disk or the named Laravel Cloud public bucket disk. The cell row stores the disk, object path, URL, checksum, size, source timestamp, and expiry.
 7. `/stats` reports processed tiles, job attempts, Overpass calls, average batch duration, and recent batches.
 

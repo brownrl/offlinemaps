@@ -90,7 +90,7 @@ class ProcessH3Batch implements ShouldQueue
         }
 
         $processingStarted = hrtime(true);
-        $writtenPaths = [];
+        $attemptedPaths = [];
 
         try {
             $cellIds = $batch->cell_ids ?? [];
@@ -112,19 +112,12 @@ class ProcessH3Batch implements ShouldQueue
             unset($source['elements']);
             $diskName = (string) config('maps.tile_disk', 'public');
             $disk = Storage::disk($diskName);
-            $generatedAt = now();
-            $version = $generatedAt->format('YmdHisv').'-'.bin2hex(random_bytes(4));
             $preparedCells = [];
 
             foreach ($tileBytesByCell as $cellId => $bytes) {
                 $path = trim((string) config('maps.tile_directory', 'tiles'), '/').'/res'
-                    .(int) config('maps.resolution', 7)."/{$cellId}/{$version}.h3d.zlib";
-
-                if (! $disk->put($path, $bytes)) {
-                    throw new RuntimeException("Could not store map tile {$cellId} on disk {$diskName}.");
-                }
-
-                $writtenPaths[] = $path;
+                    .(int) config('maps.resolution', 7)."/{$cellId}/tile.h3d.zlib";
+                $sha256 = hash('sha256', $bytes);
                 $url = $disk->url($path);
 
                 if (! is_string($url) || $url === '') {
@@ -133,14 +126,15 @@ class ProcessH3Batch implements ShouldQueue
 
                 $preparedCells[$cellId] = [
                     'path' => $path,
-                    'url' => $url,
+                    'url' => $url.(str_contains($url, '?') ? '&' : '?').'v='.$sha256,
                     'size' => strlen($bytes),
-                    'sha256' => hash('sha256', $bytes),
+                    'sha256' => $sha256,
+                    'bytes' => $bytes,
                 ];
             }
 
             $durationMs = (int) round((hrtime(true) - $processingStarted) / 1_000_000);
-            $oldPaths = DB::transaction(function () use ($batch, $preparedCells, $source, $diskName, $durationMs): ?array {
+            DB::transaction(function () use ($batch, $preparedCells, $source, $diskName, $disk, $durationMs, &$attemptedPaths): void {
                 $cells = H3Cell::query()->whereIn('h3_index', array_keys($preparedCells))
                     ->where('map_processing_batch_id', $batch->id)
                     ->lockForUpdate()->get()->keyBy('h3_index');
@@ -148,17 +142,17 @@ class ProcessH3Batch implements ShouldQueue
 
                 if ($lockedBatch->status !== 'processing' || $cells->count() !== count($preparedCells)
                     || array_diff(array_keys($preparedCells), $cells->keys()->all()) !== []) {
-                    return null;
+                    return;
                 }
 
-                $oldPaths = [];
                 $expiresAt = now()->addYears((int) config('maps.freshness_years', 2));
 
                 foreach ($preparedCells as $cellId => $tile) {
                     $cell = $cells->get($cellId);
 
-                    if ($cell->tile_path !== null && $cell->tile_disk === $diskName) {
-                        $oldPaths[] = $cell->tile_path;
+                    $attemptedPaths[$cellId] = $tile['path'];
+                    if (! $disk->put($tile['path'], $tile['bytes'], ['CacheControl' => 'no-cache'])) {
+                        throw new RuntimeException("Could not store map tile {$cellId} on disk {$diskName}.");
                     }
 
                     $cell->forceFill([
@@ -188,21 +182,7 @@ class ProcessH3Batch implements ShouldQueue
                     'osm_timestamp' => $source['osm_timestamp'],
                     'error_message' => null,
                 ])->save();
-
-                return $oldPaths;
             });
-
-            if ($oldPaths === null) {
-                foreach ($writtenPaths as $path) {
-                    $disk->delete($path);
-                }
-
-                return;
-            }
-
-            foreach (array_unique($oldPaths) as $oldPath) {
-                $disk->delete($oldPath);
-            }
         } catch (OverpassDeferredException $exception) {
             $durationMs = (int) round((hrtime(true) - $processingStarted) / 1_000_000);
             $shouldRetry = DB::transaction(function () use ($batch, $exception, $durationMs): bool {
@@ -236,8 +216,12 @@ class ProcessH3Batch implements ShouldQueue
                 $this->release($exception->retryAfterSeconds);
             }
         } catch (Throwable $exception) {
-            foreach ($writtenPaths as $path) {
-                Storage::disk((string) config('maps.tile_disk', 'public'))->delete($path);
+            // An overwrite may have succeeded before a later write or transaction failed.
+            // Do not serve its old checksum, and never delete the fixed object on failure.
+            foreach ($attemptedPaths as $cellId => $path) {
+                H3Cell::query()->whereKey($cellId)->where('map_processing_batch_id', $batch->id)
+                    ->where('tile_disk', $diskName)->where('tile_path', $path)
+                    ->update(['tile_url' => null, 'updated_at' => now()]);
             }
 
             $durationMs = (int) round((hrtime(true) - $processingStarted) / 1_000_000);
