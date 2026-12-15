@@ -230,7 +230,7 @@ class ProcessH3Batch implements ShouldQueue
                 ->get()
                 ->each(function (H3Cell $cell) use ($exception): void {
                     $cell->forceFill([
-                        'status' => $cell->hasTile() ? 'ready' : 'failed',
+                        'status' => $cell->hasCurrentTile() ? 'ready' : 'failed',
                         'map_processing_batch_id' => null,
                         'processing_started_at' => null,
                         'retry_after_at' => now()->addHour(),

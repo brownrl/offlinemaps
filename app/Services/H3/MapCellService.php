@@ -61,7 +61,7 @@ class MapCellService
                 $cell = $cells->get($cellId);
                 $hasActiveBatch = $cell->map_processing_batch_id !== null
                     && $activeBatchIds->contains($cell->map_processing_batch_id);
-                $needsTile = ! $cell->hasTile();
+                $needsTile = ! $cell->hasCurrentTile();
                 $needsRefresh = $cell->expires_at !== null && $cell->expires_at->isPast();
                 $canRetry = $cell->retry_after_at === null || $cell->retry_after_at->isPast();
 
@@ -105,7 +105,7 @@ class MapCellService
 
         $cells = H3Cell::query()->whereIn('h3_index', $cellIds)->get()->keyBy('h3_index');
         $requested = $cells->get($requestedId);
-        $requestedReady = $requested->hasTile();
+        $requestedReady = $requested->hasCurrentTile();
         $retryAfter = null;
         $httpStatus = 200;
 
@@ -141,16 +141,18 @@ class MapCellService
     /** @return array<string, mixed> */
     private function cellPayload(H3Cell $cell): array
     {
+        $ready = $cell->hasCurrentTile();
+
         return [
             'h3_index' => $cell->h3_index,
-            'status' => $cell->hasTile() ? 'ready' : $cell->status,
-            'ready' => $cell->hasTile(),
+            'status' => $ready ? 'ready' : $cell->status,
+            'ready' => $ready,
             'stale' => $cell->tileIsStale(),
-            'tile_url' => $cell->tile_url,
-            'generated_at' => $cell->generated_at?->toIso8601String(),
-            'expires_at' => $cell->expires_at?->toIso8601String(),
-            'size_bytes' => $cell->tile_size_bytes,
-            'sha256' => $cell->sha256,
+            'tile_url' => $ready ? $cell->tile_url : null,
+            'generated_at' => $ready ? $cell->generated_at?->toIso8601String() : null,
+            'expires_at' => $ready ? $cell->expires_at?->toIso8601String() : null,
+            'size_bytes' => $ready ? $cell->tile_size_bytes : null,
+            'sha256' => $ready ? $cell->sha256 : null,
         ];
     }
 }

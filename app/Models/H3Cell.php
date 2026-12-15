@@ -46,8 +46,15 @@ class H3Cell extends Model
         return filled($this->tile_path) && filled($this->tile_url);
     }
 
+    public function hasCurrentTile(): bool
+    {
+        return $this->hasTile()
+            && $this->format_version === (int) config('maps.format_version', 1)
+            && $this->style_version === (int) config('maps.style_version', 1);
+    }
+
     public function tileIsStale(): bool
     {
-        return $this->hasTile() && $this->expires_at?->isPast();
+        return $this->hasCurrentTile() && $this->expires_at?->isPast();
     }
 }

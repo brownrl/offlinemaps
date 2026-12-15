@@ -12,7 +12,7 @@ The first implementation is server-side. The device is expected to be a LilyGO T
 
 - Show streets, roads, cycling paths, and walking paths that help the rider recognize junctions and nearby route choices. Include useful branches near the rider; the base map should not be limited to the GPX route itself.
 - Omit general points of interest, building names, and street names from the initial scope. Town or village labels may be useful in the overview later.
-- The current map-style direction excludes motorways and trunk roads. The initial highway classes are documented under Tile contents below; parking aisle and driveway filtering still needs visual review.
+- The map shows street and path lines on white. It excludes motorways, trunk roads, service roads, pedestrian areas, and tagged sidewalks and crossings. The selected highway classes are documented under Tile contents below.
 - Keep the GPX route or recorded track visible even when the base-map cell is missing. Draw the base map when it arrives.
 - The expected normal screen view covers roughly 200–300 metres. A fixed overview of roughly 4–5 kilometres is being considered, with an automatic return to the normal view after about 10 seconds. These are device interaction assumptions to confirm on hardware.
 - H3 cell resolution controls the geographic size of a cache cell; it does not control road detail or screen zoom. The device may display only part of one H3 cell or need several cells for one view. The hexagons are storage and delivery units, not shapes to draw on screen.
@@ -132,10 +132,9 @@ Street names, building names, and general points of interest are out of scope fo
 | 1 | `secondary`, `secondary_link` |
 | 2 | `tertiary`, `tertiary_link` |
 | 3 | `unclassified`, `residential`, `living_street`, `road` |
-| 4 | `service` |
-| 5 | `cycleway`, `track`, `path`, `footway`, `pedestrian`, `bridleway`, `steps` |
+| 5 | `cycleway`, `track`, `path`, `footway`, `pedestrian`, `bridleway` |
 
-Motorway and trunk classes remain excluded. The initial `service` class may still include parking aisles and driveways; tune those tags after visual review. H3 does not require any particular binary encoding. The existing LZM work and OpenTrailPaper’s EBM format remain references; the small H3D1 prototype is the current implementation, not yet validated on hardware. General-purpose PMTiles, MVT, or MLT-style stacks currently look more complex than this embedded display needs, so they are not the default direction unless they provide a concrete benefit.
+Motorway, trunk, and service classes are excluded. Ways tagged `area=yes` or `footway=sidewalk`, `crossing`, or `traffic_island` are excluded. The prototype draws each remaining way as a one-pixel line. Separately mapped carriageways and genuine parallel paths can still appear as separate lines. Style version 2 regenerates older tiles on request. H3 does not require any particular binary encoding. The existing LZM work and OpenTrailPaper’s EBM format remain references; the small H3D1 prototype is the current implementation, not yet validated on hardware. General-purpose PMTiles, MVT, or MLT-style stacks currently look more complex than this embedded display needs, so they are not the default direction unless they provide a concrete benefit.
 
 ## Prototype evidence
 
@@ -171,7 +170,7 @@ Device firmware, Bluetooth or Wi-Fi transfer code, SD-card indexing and eviction
 - Should the first data source remain Overpass.ch, and at what usage level should a regional PBF or PostGIS pipeline replace it?
 - What device authentication and tile-cache validation protocol should the API use?
 - How should OSM attribution and ODbL obligations appear in the device and service?
-- Should `service` ways be filtered further to remove parking aisles and driveways?
+- Should separately mapped carriageways or parallel paths be combined for display after visual review?
 - Does the H3D1 decoder and the chosen one-ring coverage work well on the LilyGO T5 at both device zoom settings?
 
 ## References

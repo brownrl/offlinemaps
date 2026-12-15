@@ -28,6 +28,7 @@ class OverpassXmlParser
             $osmTimestamp = null;
             $wayDepth = null;
             $highway = null;
+            $excluded = false;
             $geometry = [];
             $remark = null;
 
@@ -43,12 +44,18 @@ class OverpassXmlParser
                     } elseif ($reader->localName === 'way') {
                         $wayDepth = $reader->depth;
                         $highway = null;
+                        $excluded = false;
                         $geometry = [];
                     } elseif ($reader->localName === 'tag' && $wayDepth !== null
-                        && $reader->depth === $wayDepth + 1
-                        && $reader->getAttribute('k') === 'highway') {
+                        && $reader->depth === $wayDepth + 1) {
+                        $key = $reader->getAttribute('k');
                         $value = $reader->getAttribute('v');
-                        $highway = is_string($value) ? $value : null;
+                        if ($key === 'highway' && is_string($value)) {
+                            $highway = $value;
+                        } elseif (($key === 'area' && $value === 'yes')
+                            || ($key === 'footway' && in_array($value, ['sidewalk', 'crossing', 'traffic_island'], true))) {
+                            $excluded = true;
+                        }
                     } elseif ($reader->localName === 'nd' && $wayDepth !== null && $reader->depth === $wayDepth + 1) {
                         $lat = $reader->getAttribute('lat');
                         $lng = $reader->getAttribute('lon');
@@ -59,7 +66,7 @@ class OverpassXmlParser
                     }
                 } elseif ($reader->nodeType === XMLReader::END_ELEMENT) {
                     if ($reader->localName === 'way' && $wayDepth === $reader->depth) {
-                        if ($highway !== null && count($geometry) >= 2) {
+                        if (! $excluded && $highway !== null && count($geometry) >= 2) {
                             $elements[] = [
                                 'highway' => $highway,
                                 'geometry' => $geometry,
@@ -68,6 +75,7 @@ class OverpassXmlParser
 
                         $wayDepth = null;
                         $highway = null;
+                        $excluded = false;
                         $geometry = [];
                     }
                 }

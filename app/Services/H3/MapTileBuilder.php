@@ -24,14 +24,12 @@ class MapTileBuilder
         'residential' => 3,
         'living_street' => 3,
         'road' => 3,
-        'service' => 4,
         'cycleway' => 5,
         'track' => 5,
         'path' => 5,
         'footway' => 5,
         'pedestrian' => 5,
         'bridleway' => 5,
-        'steps' => 5,
     ];
 
     public function __construct(
@@ -98,7 +96,7 @@ class MapTileBuilder
 
         foreach ($bounds['boxes'] as $box) {
             $statements[] = sprintf(
-                'way["highway"~"^(%s)$"](%.7f,%.7f,%.7f,%.7f);',
+                'way["highway"~"^(%s)$"]["area"!="yes"]["footway"!~"^(sidewalk|crossing|traffic_island)$"](%.7f,%.7f,%.7f,%.7f);',
                 $highwayPattern,
                 $bounds['south'],
                 $box['west'],
